@@ -1,0 +1,561 @@
+openapi: "3.1.0"
+info:
+  title: Fifer Audit — Evidence Locker API
+  version: "1.0.0"
+  description: |
+    REST API for the Evidence Locker — a NIST 800-53 evidence management system.
+
+    **Authentication**: All endpoints (except health) require a valid NextAuth session cookie.
+    Sign in via `POST /api/auth/signin` to obtain a session.
+
+    **RBAC**: Endpoints are annotated with the minimum required role.
+    - ADMIN: full access
+    - REVIEWER: can view all evidence, review tags, access audit trail
+    - UPLOADER: can upload evidence, view own uploads only
+
+  contact:
+    name: CVP NextLabs
+    email: jasonwhitehead@cvpcorp.com
+
+servers:
+  - url: http://localhost:3000
+    description: Local development
+
+tags:
+  - name: health
+    description: Readiness and liveness probes
+  - name: systems
+    description: Systems under assessment
+  - name: evidence
+    description: Evidence artifact management
+  - name: upload
+    description: File upload endpoint
+  - name: audit
+    description: Immutable audit trail
+  - name: admin
+    description: User management (ADMIN only)
+
+paths:
+
+  /api/health:
+    get:
+      tags: [health]
+      summary: Health check
+      description: Returns system health with DB, Redis, and queue depth checks.
+      security: []
+      responses:
+        "200":
+          description: All systems healthy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+        "503":
+          description: One or more dependencies degraded
+
+  /api/v1/systems:
+    get:
+      tags: [systems]
+      summary: List systems
+      description: Returns paginated list of systems. All roles.
+      parameters:
+        - { name: page, in: query, schema: { type: integer, default: 1 } }
+        - { name: limit, in: query, schema: { type: integer, default: 20, maximum: 100 } }
+        - { name: search, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: Paginated systems list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PaginatedSystems"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+    post:
+      tags: [systems]
+      summary: Create system
+      description: Creates a new system. Requires REVIEWER or ADMIN role.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, maxLength: 200 }
+                description: { type: string, maxLength: 1000 }
+      responses:
+        "201":
+          description: System created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/System" }
+        "400": { $ref: "#/components/responses/ValidationError" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/v1/systems/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [systems]
+      summary: Get system
+      responses:
+        "200":
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/System" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [systems]
+      summary: Update system (ADMIN)
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                description: { type: string, nullable: true }
+      responses:
+        "200":
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/System" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    delete:
+      tags: [systems]
+      summary: Delete system (ADMIN)
+      description: Only allowed when system has no evidence items.
+      responses:
+        "204": { description: Deleted }
+        "400": { $ref: "#/components/responses/ValidationError" }
+
+  /api/v1/upload:
+    post:
+      tags: [upload]
+      summary: Upload evidence file
+      description: |
+        Uploads a file and creates an evidence record. AI tagging runs asynchronously
+        in the background — the response is immediate.
+
+        **File constraints**: PDF, PNG, JPG, CSV. Maximum 10MB.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file, systemId]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  description: File to upload (PDF, PNG, JPG, CSV, max 10MB)
+                systemId:
+                  type: string
+                  description: CUID of the target system
+      responses:
+        "201":
+          description: File uploaded, AI tagging job enqueued
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  evidenceId: { type: string }
+                  jobId: { type: string }
+                  status: { type: string, enum: [PENDING] }
+                  filename: { type: string }
+                  systemId: { type: string }
+                  uploadedAt: { type: string, format: date-time }
+        "400": { $ref: "#/components/responses/ValidationError" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/evidence:
+    get:
+      tags: [evidence]
+      summary: List evidence
+      description: |
+        Paginated, filterable evidence list.
+        UPLOADER role sees only their own uploads.
+        REVIEWER and ADMIN see all evidence.
+      parameters:
+        - { name: systemId, in: query, schema: { type: string } }
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [PENDING, PROCESSING, TAGGED, ACCEPTED, REJECTED]
+        - name: family
+          in: query
+          description: Comma-separated NIST family codes (e.g. AC,AU)
+          schema: { type: string }
+        - { name: search, in: query, schema: { type: string } }
+        - { name: page, in: query, schema: { type: integer, default: 1 } }
+        - { name: limit, in: query, schema: { type: integer, default: 20 } }
+        - name: sortField
+          in: query
+          schema: { type: string, enum: [uploadedAt, filename] }
+        - name: sortDir
+          in: query
+          schema: { type: string, enum: [asc, desc] }
+      responses:
+        "200":
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PaginatedEvidence" }
+
+  /api/v1/evidence/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [evidence]
+      summary: Get evidence details
+      responses:
+        "200":
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EvidenceDetail" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [evidence]
+      summary: Update evidence status (REVIEWER, ADMIN)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status:
+                  type: string
+                  enum: [PENDING, TAGGED, ACCEPTED, REJECTED]
+      responses:
+        "200":
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Evidence" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    delete:
+      tags: [evidence]
+      summary: Delete evidence (ADMIN)
+      description: Also deletes the physical file from storage.
+      responses:
+        "204": { description: Deleted }
+
+  /api/v1/evidence/{id}/tags:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [evidence]
+      summary: Accept or reject a tag (REVIEWER, ADMIN)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tagId, action]
+              properties:
+                tagId: { type: string }
+                action: { type: string, enum: [ACCEPT, REJECT] }
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tagId: { type: string }
+                  status: { type: string, enum: [ACCEPTED, REJECTED] }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/evidence/{id}/download:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [evidence]
+      summary: Download evidence file
+      responses:
+        "200":
+          description: File download
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/audit:
+    get:
+      tags: [audit]
+      summary: Get audit trail (REVIEWER, ADMIN)
+      parameters:
+        - { name: evidenceId, in: query, schema: { type: string } }
+        - { name: userId, in: query, schema: { type: string } }
+        - name: action
+          in: query
+          schema:
+            type: string
+            enum: [EVIDENCE_UPLOADED, EVIDENCE_STATUS_CHANGED, EVIDENCE_DELETED,
+                   TAG_AI_ASSIGNED, TAG_ACCEPTED, TAG_REJECTED, TAG_OVERRIDDEN,
+                   USER_CREATED, USER_ROLE_CHANGED, SYSTEM_CREATED]
+        - { name: from, in: query, schema: { type: string, format: date-time } }
+        - { name: to, in: query, schema: { type: string, format: date-time } }
+        - { name: page, in: query, schema: { type: integer, default: 1 } }
+        - { name: limit, in: query, schema: { type: integer, default: 50 } }
+      responses:
+        "200":
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PaginatedAuditEntries" }
+
+  /api/v1/admin/users:
+    get:
+      tags: [admin]
+      summary: List users (ADMIN)
+      responses:
+        "200":
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PaginatedUsers" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+    post:
+      tags: [admin]
+      summary: Create user (ADMIN)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, name, password, role]
+              properties:
+                email: { type: string, format: email }
+                name: { type: string }
+                password: { type: string, minLength: 8 }
+                role: { type: string, enum: [ADMIN, REVIEWER, UPLOADER] }
+      responses:
+        "201":
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/User" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/v1/admin/users/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    patch:
+      tags: [admin]
+      summary: Update user role/status (ADMIN)
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                role: { type: string, enum: [ADMIN, REVIEWER, UPLOADER] }
+                active: { type: boolean }
+                name: { type: string }
+      responses:
+        "200":
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/User" }
+    delete:
+      tags: [admin]
+      summary: Deactivate user (soft delete) (ADMIN)
+      responses:
+        "204": { description: Deactivated }
+
+components:
+
+  schemas:
+
+    HealthResponse:
+      type: object
+      properties:
+        status: { type: string, enum: [ok, degraded] }
+        checks:
+          type: object
+          properties:
+            db: { type: string }
+            redis: { type: string }
+            queue_depth: { type: object }
+        version: { type: string }
+        uptime: { type: number }
+        timestamp: { type: string, format: date-time }
+
+    System:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        description: { type: string, nullable: true }
+        evidenceCount: { type: integer }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    PaginatedSystems:
+      type: object
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/System" } }
+        total: { type: integer }
+        page: { type: integer }
+        limit: { type: integer }
+
+    EvidenceTag:
+      type: object
+      properties:
+        id: { type: string }
+        family: { type: string }
+        controlIds: { type: array, items: { type: string } }
+        confidence: { type: number, minimum: 0, maximum: 1 }
+        rationale: { type: string }
+        status: { type: string, enum: [AI_SUGGESTED, ACCEPTED, REJECTED] }
+        reviewedAt: { type: string, format: date-time, nullable: true }
+
+    Evidence:
+      type: object
+      properties:
+        id: { type: string }
+        filename: { type: string }
+        mimeType: { type: string }
+        sizeBytes: { type: integer }
+        status:
+          type: string
+          enum: [PENDING, PROCESSING, TAGGED, ACCEPTED, REJECTED]
+        jobId: { type: string, nullable: true }
+        uploadedAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        system: { $ref: "#/components/schemas/System" }
+        uploadedBy: { $ref: "#/components/schemas/UserPublic" }
+        tags:
+          type: array
+          items: { $ref: "#/components/schemas/EvidenceTag" }
+
+    EvidenceDetail:
+      allOf:
+        - $ref: "#/components/schemas/Evidence"
+        - type: object
+          properties:
+            auditEntries:
+              type: array
+              items: { $ref: "#/components/schemas/AuditEntry" }
+
+    PaginatedEvidence:
+      type: object
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/Evidence" } }
+        total: { type: integer }
+        page: { type: integer }
+        limit: { type: integer }
+        pages: { type: integer }
+
+    AuditEntry:
+      type: object
+      properties:
+        id: { type: string }
+        action: { type: string }
+        meta: { type: object }
+        ipAddress: { type: string, nullable: true }
+        createdAt: { type: string, format: date-time }
+        user: { $ref: "#/components/schemas/UserPublic", nullable: true }
+        evidence:
+          nullable: true
+          type: object
+          properties:
+            id: { type: string }
+            filename: { type: string }
+
+    PaginatedAuditEntries:
+      type: object
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/AuditEntry" } }
+        total: { type: integer }
+        page: { type: integer }
+        limit: { type: integer }
+        pages: { type: integer }
+
+    User:
+      type: object
+      properties:
+        id: { type: string }
+        email: { type: string, format: email }
+        name: { type: string }
+        role: { type: string, enum: [ADMIN, REVIEWER, UPLOADER] }
+        active: { type: boolean }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    UserPublic:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        email: { type: string, format: email }
+
+    PaginatedUsers:
+      type: object
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/User" } }
+        total: { type: integer }
+        page: { type: integer }
+        limit: { type: integer }
+
+    Error:
+      type: object
+      properties:
+        error: { type: string }
+        message: { type: string }
+        details: {}
+
+  responses:
+
+    Unauthorized:
+      description: Authentication required
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { error: UNAUTHORIZED, message: Authentication required }
+
+    Forbidden:
+      description: Insufficient permissions
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { error: FORBIDDEN, message: Required role ADMIN or REVIEWER }
+
+    NotFound:
+      description: Resource not found
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { error: NOT_FOUND, message: Evidence not found }
+
+    ValidationError:
+      description: Invalid request data
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { error: VALIDATION_ERROR, message: File type not allowed }
+
+    Conflict:
+      description: Resource already exists
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { error: CONFLICT, message: System with this name already exists }
+
+  securitySchemes:
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: next-auth.session-token
+
+security:
+  - cookieAuth: []

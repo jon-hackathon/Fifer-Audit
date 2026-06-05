@@ -30,8 +30,23 @@ yarn-debug.log*
 yarn-error.log*
 .pnpm-debug.log*
 
-# env files (can opt-in for committing if needed)
-.env*
+# env files — never commit real secrets
+.env
+.env.local
+.env.production
+.env*.local
+# .env.example IS committed (documents required variables)
+
+# uploads directory (generated at runtime)
+/uploads
+/tmp/fifer-uploads
+
+# test artifacts
+/playwright-report
+/test-results
+
+# worker dist output
+/dist
 
 # vercel
 .vercel
@@ -39,3 +54,5 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+/src/generated/prisma

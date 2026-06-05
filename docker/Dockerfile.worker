@@ -1,0 +1,46 @@
+# docker/Dockerfile.worker
+# Standalone BullMQ worker process — separate from the Next.js app
+# This allows independent scaling: run more worker containers without touching the web tier.
+
+FROM node:22-alpine AS deps
+WORKDIR /app
+
+RUN apk add --no-cache libc6-compat openssl
+
+COPY package*.json ./
+COPY prisma ./prisma
+COPY tsconfig.json ./
+
+RUN npm ci --frozen-lockfile && npx prisma generate
+
+# ─── Builder ─────────────────────────────────────────────────────────────────
+FROM deps AS builder
+WORKDIR /app
+
+COPY src ./src
+COPY worker ./worker
+
+# Compile TypeScript to dist/
+RUN npx tsc --project tsconfig.json
+
+# ─── Runner ──────────────────────────────────────────────────────────────────
+FROM node:22-alpine AS runner
+WORKDIR /app
+
+ENV NODE_ENV=production
+
+RUN addgroup --system --gid 1001 nodejs && \
+    adduser  --system --uid 1001 worker
+
+# Only copy what the worker needs
+COPY --from=builder                        /app/dist            ./dist
+COPY --from=builder                        /app/node_modules    ./node_modules
+COPY --from=builder                        /app/node_modules/.prisma ./node_modules/.prisma
+COPY --from=deps                            /app/prisma          ./prisma
+
+# Create uploads directory (shared volume with app container)
+RUN mkdir -p /app/uploads && chown worker:nodejs /app/uploads
+
+USER worker
+
+CMD ["node", "dist/worker/index.js"]
